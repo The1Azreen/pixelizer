@@ -103,6 +103,69 @@ def reveal(path):
         open_path(str(path if path.is_dir() else path.parent))
 
 
+class FileDrop:
+    """Accept files dragged from Explorer onto a Tk window: Windows only, no extra packages.
+
+    Tk 8.6 has no drag and drop, so this uses the shell's WM_DROPFILES message: DragAcceptFiles
+    on the top-level window (drops on any child bubble up to it) and a subclassed window
+    procedure that reads the paths.
+
+    The callback runs inside the window procedure, i.e. in the middle of Tk's own event handling,
+    where calling into tkinter crashes the interpreter. It must not touch Tk: hand the paths to a
+    queue and pick them up from the Tk loop instead.
+    """
+
+    WM_DROPFILES = 0x0233
+    GWLP_WNDPROC = -4
+
+    def __init__(self, window, callback):
+        from ctypes import wintypes as wt
+        self.window, self.callback = window, callback
+        user32, shell32 = ctypes.windll.user32, ctypes.windll.shell32
+        lresult = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(lresult, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+        user32.GetParent.argtypes, user32.GetParent.restype = [wt.HWND], wt.HWND
+        user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        user32.CallWindowProcW.restype = lresult
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wt.UINT, wt.LPWSTR, wt.UINT]
+        shell32.DragQueryFileW.restype = wt.UINT
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragAcceptFiles.argtypes = [wt.HWND, wt.BOOL]
+        self.user32, self.shell32 = user32, shell32
+
+        window.update_idletasks()
+        self.hwnd = user32.GetParent(window.winfo_id())  # Tk's frame window around the toplevel
+        self._proc = self.WNDPROC(self._wndproc)        # keep a reference: ctypes callbacks must stay alive
+        self._old = user32.SetWindowLongPtrW(self.hwnd, self.GWLP_WNDPROC,
+                                             ctypes.cast(self._proc, ctypes.c_void_p).value)
+        shell32.DragAcceptFiles(self.hwnd, True)
+        try:  # still accept drops from Explorer if the app runs as administrator
+            for msg in (self.WM_DROPFILES, 0x004A, 0x0049):  # WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA
+                user32.ChangeWindowMessageFilterEx(self.hwnd, msg, 1, None)
+        except Exception:
+            pass
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == self.WM_DROPFILES:
+            try:
+                paths = []
+                for i in range(self.shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)):
+                    size = self.shell32.DragQueryFileW(wparam, i, None, 0) + 1
+                    buf = ctypes.create_unicode_buffer(size)
+                    self.shell32.DragQueryFileW(wparam, i, buf, size)
+                    paths.append(buf.value)
+            finally:
+                self.shell32.DragFinish(wparam)
+            try:
+                self.callback(paths)
+            except Exception:
+                pass  # never let an error escape a window procedure
+            return 0
+        return self.user32.CallWindowProcW(self._old, hwnd, msg, wparam, lparam)
+
+
 def line_points(a, b):
     """Pixels on the straight line from a to b (Bresenham), excluding a."""
     (x0, y0), (x1, y1) = a, b
@@ -234,7 +297,7 @@ class DropZone(tk.Canvas):
     def __init__(self, parent, command):
         super().__init__(parent, width=px(300), height=px(92), bg=CARD, highlightthickness=0, cursor="hand2")
         self.command = command
-        self.title, self.subtitle = "Choose an image", "Click to browse  ·  Ctrl+V to paste"
+        self.title, self.subtitle = "Choose an image", "Click, drop a file here or Ctrl+V"
         self.thumb = None
         self.hover = False
         self.bind("<Configure>", lambda e: self.draw())
@@ -377,7 +440,7 @@ class Preview(tk.Canvas):
                                           oy + (y + 1) * cell - 1, fill=color, outline="")
         self.create_text(w // 2, oy + 8 * cell + px(22), text="Your pixel art appears here",
                          fill=MUTED, font=(UI, 11, "bold"))
-        self.create_text(w // 2, oy + 8 * cell + px(44), text="Open an image to start  ·  Ctrl+O",
+        self.create_text(w // 2, oy + 8 * cell + px(44), text="Drop an image here, or press Ctrl+O",
                          fill=FAINT, font=(UI, 9))
 
 
@@ -396,6 +459,13 @@ class App(tk.Tk):
         self.minsize(px(980), px(700))
         setup_style(self)
         self.dark_title_bar()
+        self.file_drop = None
+        if sys.platform == "win32":
+            try:
+                # Queue the paths; poll() opens them from the Tk loop (see FileDrop).
+                self.file_drop = FileDrop(self, lambda paths: self.events.put(("drop", paths)))
+            except Exception:
+                pass  # drag and drop is a convenience; the app works without it
 
         self.source = None        # PIL image
         self.source_path = None   # Path or None (pasted)
@@ -810,11 +880,27 @@ class App(tk.Tk):
         except Exception:
             data = None
         if isinstance(data, list):
-            files = [f for f in data if Path(f).suffix.lower() in pixelize.IMAGE_TYPES]
-            if files:
-                self.load_path(files[0])
+            self.open_files(data)
         elif isinstance(data, Image.Image):
             self.set_source(data, None)
+
+    def open_files(self, paths):
+        """Open the first image among dropped or pasted files."""
+        self.deiconify()
+        self.lift()
+        self.focus_force()  # a drop leaves Explorer focused; bring Pixelizer forward
+        images = [Path(p) for p in paths if Path(p).suffix.lower() in pixelize.IMAGE_TYPES and Path(p).is_file()]
+        if images:
+            self.load_path(images[0])
+            return
+        if len(paths) == 1 and Path(paths[0]).is_dir():
+            problem = "That's a folder, not an image."
+        elif len(paths) == 1:
+            problem = "That file isn't an image Pixelizer can open."
+        else:
+            problem = "None of those files is an image Pixelizer can open."
+        kinds = ", ".join(e.lstrip(".").upper() for e in pixelize.IMAGE_TYPES if e not in (".jpeg", ".tiff"))
+        self.info_label.config(text=f"{problem}  Try {kinds}.", fg=WARN)
 
     def load_path(self, path):
         try:
@@ -942,6 +1028,8 @@ class App(tk.Tk):
                     self.info_label.config(text=f"Failed: {data}", fg=BAD)
                     if self.dirty:
                         self.render()
+                elif kind == "drop":
+                    self.open_files(data)
                 elif kind == "install":
                     self.install_btn.config(text=f"Downloading… {data * 100:.0f}%")
                 elif kind == "installed":

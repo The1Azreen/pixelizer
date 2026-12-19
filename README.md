@@ -30,14 +30,14 @@ This downloads [U²-Net-p](https://github.com/xuebinqin/U-2-Net) into `models/`.
 
 ## Desktop app
 
-Double-click **`pixelizer_gui.pyw`** (or run `python pixelizer_gui.pyw`). Pick an image (or paste one with **Ctrl+V**), set the size and look, and the preview updates live. Then choose a format and hit **Save** (**Ctrl+S**).
+Double-click **`pixelizer_gui.pyw`** (or run `python pixelizer_gui.pyw`). Pick an image, drag one onto the window (Windows), or paste one with **Ctrl+V**; set the size and look, and the preview updates live. Then choose a format and hit **Save** (**Ctrl+S**).
 
 - **Size**: type any width × height or click a preset (16 to 128). Leave one side blank to keep the proportions. *Fit* pads, *Crop* fills, *Stretch* distorts.
 - **Look**: an automatic palette with N colours, or a classic one (PICO-8, Sweetie 16, Endesga 32, Commodore 64, Game Boy, CGA, 1-bit). You can also add dithering, a 1px outline, and AI background removal.
 - **Advanced**: downscale method, contrast, saturation, background fill, trimming and stray-pixel cleanup.
 - **Preview**: toggle a pixel grid, or flip to the original to compare.
 - **Recolour**: click any colour swatch under the preview to swap that colour everywhere it's used, e.g. turn a blue sky orange. Right-click a swatch to restore it, or use **Reset colours**. Swaps stay while you tweak other settings and are included when you save.
-- **Pencil**: switch the preview to **Pencil** or **Eraser** to edit single pixels; drag to draw lines. Click the colour square next to the tools to pick any colour, click a swatch to paint with a palette colour, or right-click a pixel to pick up its colour. **Ctrl+Z** undoes a stroke and **Clear paint** removes all edits. Edits are kept while you tweak settings at the same size and are included when you save; changing the size starts a fresh grid.
+- **Pencil**: switch the preview to **Pencil** or **Eraser** to edit single pixels; drag to draw lines. Click the colour square next to the tools to pick any colour, click a swatch to paint with a palette colour, or right-click a pixel to pick up its colour. **Ctrl+Z** undoes a stroke and **Clear paint** removes all edits. With a background colour set, the eraser paints that colour instead of making a hole. Edits are kept while you tweak colours and are included when you save; changing the size or framing sets them aside, and they come back if you switch back.
 - **Export**: PNG, ICO (every size from 16 to 256 px with hard edges, ready for Windows shortcuts), GIF or lossless WebP, enlarged 1× to 16×.
 
 If the AI model isn't installed yet, the app shows an **Install AI model** button.
