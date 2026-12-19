@@ -340,27 +340,36 @@ def quantize(lab, opaque, pal_lab, dither):
         lab = to_oklab(np.clip(rgb + offset[..., None], 0, 255))
         return nearest(lab.reshape(-1, 3), pal_lab).reshape(h, w)
     if dither == "floyd":
-        work = lab.copy()
-        out = np.zeros((h, w), dtype=np.int32)
-        for y in range(h):
-            for x in range(w):
-                old = work[y, x]
-                i = int(((pal_lab - old) ** 2).sum(1).argmin())
-                out[y, x] = i
-                if not opaque[y, x]:
-                    continue
-                err = (old - pal_lab[i]) * 0.75
-                if x + 1 < w and opaque[y, x + 1]:
-                    work[y, x + 1] += err * 7 / 16
-                if y + 1 < h:
-                    if x > 0 and opaque[y + 1, x - 1]:
-                        work[y + 1, x - 1] += err * 3 / 16
-                    if opaque[y + 1, x]:
-                        work[y + 1, x] += err * 5 / 16
-                    if x + 1 < w and opaque[y + 1, x + 1]:
-                        work[y + 1, x + 1] += err * 1 / 16
-        return out
+        return floyd_steinberg(lab, opaque, pal_lab)
     return nearest(lab.reshape(-1, 3), pal_lab).reshape(h, w)
+
+
+def floyd_steinberg(lab, opaque, pal_lab, strength=0.75):
+    """Error-diffusion dither, identical to the classic raster-order loop but vectorized.
+
+    Pixel (y, x) only receives error from (y, x-1) and the three pixels above it, so every pixel
+    on the line x + 2y = t can be done at once: w + 2h numpy steps instead of w * h Python ones.
+    Within a step the "down" errors are added before the "right" one, matching raster order,
+    so the floating-point sums (and the result) are exactly those of the sequential version.
+    """
+    h, w, _ = lab.shape
+    work = lab.copy()
+    out = np.zeros((h, w), dtype=np.int32)
+    for t in range(w + 2 * (h - 1)):
+        ys = np.arange(max(0, (t - w) // 2 + 1), min(h - 1, t // 2) + 1)
+        xs = t - 2 * ys
+        old = work[ys, xs]
+        i = ((pal_lab[None] - old[:, None]) ** 2).sum(-1).argmin(1)
+        out[ys, xs] = i
+        keep = opaque[ys, xs]
+        ys, xs = ys[keep], xs[keep]
+        err = (old[keep] - pal_lab[i[keep]]) * strength
+        for dy, dx, f in ((1, -1, 3), (1, 0, 5), (1, 1, 1), (0, 1, 7)):
+            ty, tx = ys + dy, xs + dx
+            ok = (ty < h) & (tx >= 0) & (tx < w)
+            ok[ok] = opaque[ty[ok], tx[ok]]
+            work[ty[ok], tx[ok]] += err[ok] * f / 16
+    return out
 
 
 def clean_strays(idx, opaque, passes=1):
