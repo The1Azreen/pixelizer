@@ -74,6 +74,7 @@ def px(n):
     return round(n * SCALE)
 
 
+ERASE = "erase"     # pencil-edit value for erased pixels: background colour if one is set, else transparent
 SWAP_MATCH = 0.06  # OKLab distance within which a colour swap follows its colour into a new render
 
 
@@ -407,7 +408,8 @@ class App(tk.Tk):
         self.layout = None        # layout key of the shown result; edits belong to it
         self.paint_stash = {}     # layout key -> (edits, undo_stack) set aside when the layout changed
         self.swatch_hits = []     # (x0, x1, original rgb) for each drawn swatch
-        self.edits = {}           # pencil/eraser edits on top of the render: {(col, row): rgba}
+        self.edits = {}           # pencil/eraser edits on top of the render: {(col, row): rgba or ERASE}
+        self.result_bg = ""       # background setting the shown result was rendered with
         self.undo_stack = []      # one {(col, row): previous edit or None} per stroke
         self.stroke = None        # the stroke being drawn
         self.last_pixel = None
@@ -883,7 +885,7 @@ class App(tk.Tk):
         self.busy = True
         self.dirty = False
         source, cutout = self.source, self.cutout
-        layout = layout_key(s)
+        layout, bg = layout_key(s), s.background
 
         def work():
             t = time.perf_counter()
@@ -895,7 +897,7 @@ class App(tk.Tk):
                 else:
                     cut = cutout
                 result, palette = pixelize.pixelize(source, s, cutout=cut)
-                self.events.put(("rendered", (source, result, palette, time.perf_counter() - t, layout)))
+                self.events.put(("rendered", (source, result, palette, time.perf_counter() - t, layout, bg)))
             except Exception as e:
                 self.events.put(("render_failed", str(e)))
 
@@ -926,8 +928,9 @@ class App(tk.Tk):
                 elif kind == "rendered":
                     self.busy = False
                     self.show_busy(False)
-                    src, result, palette, secs, layout = data
+                    src, result, palette, secs, layout, bg = data
                     if src is self.source:
+                        self.result_bg = bg
                         self.show_result(result, palette, secs, layout)
                     if self.dirty or src is not self.source:
                         self.render()
@@ -1013,9 +1016,11 @@ class App(tk.Tk):
         if not self.edits:
             return img
         rgba = np.asarray(img.convert("RGBA")).copy()
+        # Erasing means "back to empty": the background fill if the render has one, else transparent.
+        erased = (*pixelize.parse_hex(self.result_bg), 255) if self.result_bg else (0, 0, 0, 0)
         for (col, row), value in self.edits.items():
             if row < rgba.shape[0] and col < rgba.shape[1]:
-                rgba[row, col] = value
+                rgba[row, col] = erased if value == ERASE else value
         return Image.fromarray(rgba, "RGBA")
 
     def draw_swatches(self):
@@ -1154,7 +1159,7 @@ class App(tk.Tk):
         # Fill the gap since the last event so fast drags draw a continuous line.
         points = line_points(self.last_pixel, xy) if self.last_pixel else [xy]
         self.last_pixel = xy
-        value = (*self.brush, 255) if self.tool_var.get() == "pencil" else (0, 0, 0, 0)
+        value = (*self.brush, 255) if self.tool_var.get() == "pencil" else ERASE
         changed = False
         for p in points:
             if self.edits.get(p) == value:
@@ -1205,9 +1210,12 @@ class App(tk.Tk):
             return
         path = Path(path)
         if path.suffix.lower() not in pixelize.SAVE_TYPES:
-            path = path.with_suffix(ext)
+            path = path.with_name(path.name + ext)  # append, so "my.sprite" doesn't lose ".sprite"
+        # The typed extension decides the format, so it also decides whether the export scale applies
+        # (picking ICO and typing name.png must still honour the scale, and vice versa).
+        scale = 1 if path.suffix.lower() == ".ico" else int(self.scale_var.get())
         try:
-            pixelize.save(self.final(), path, 1 if path.suffix.lower() == ".ico" else scale)
+            pixelize.save(self.final(), path, scale)
         except Exception as e:
             messagebox.showerror("Save failed", str(e))
             return
