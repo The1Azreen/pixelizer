@@ -74,6 +74,17 @@ def px(n):
     return round(n * SCALE)
 
 
+SWAP_MATCH = 0.06  # OKLab distance within which a colour swap follows its colour into a new render
+
+
+def layout_key(s):
+    """The settings that decide where each source area lands in the output grid. Pencil edits are
+    pinned to pixel positions, so they belong to one layout; colour-only settings are left out."""
+    fit = s.fit if s.width and s.height else None      # only matters when both sides are fixed
+    cutout = s.remove_bg if s.trim else None           # a cutout only moves pixels by changing the trim
+    return (s.width, s.height, s.pixel_size, fit, s.trim, cutout, s.outline)
+
+
 def open_path(path):
     if sys.platform == "win32":
         os.startfile(path)
@@ -390,7 +401,11 @@ class App(tk.Tk):
         self.cutout = None        # cached AI cutout of self.source
         self.result = None
         self.palette = []
-        self.color_map = {}       # palette swaps chosen by clicking swatches: {old rgb: new rgb}
+        self.color_swaps = {}     # swaps the user chose by clicking swatches: {old rgb: new rgb}
+        self.color_map = {}       # those swaps matched onto the current palette: {palette rgb: new rgb}
+        self.swap_origin = {}     # palette rgb -> the color_swaps key it was matched from
+        self.layout = None        # layout key of the shown result; edits belong to it
+        self.paint_stash = {}     # layout key -> (edits, undo_stack) set aside when the layout changed
         self.swatch_hits = []     # (x0, x1, original rgb) for each drawn swatch
         self.edits = {}           # pencil/eraser edits on top of the render: {(col, row): rgba}
         self.undo_stack = []      # one {(col, row): previous edit or None} per stroke
@@ -809,9 +824,13 @@ class App(tk.Tk):
         if img.mode not in ("RGB", "RGBA"):
             img = img.convert("RGBA")
         self.source, self.source_path, self.cutout = img, path, None
+        self.color_swaps.clear()
         self.color_map.clear()
+        self.swap_origin.clear()
         self.edits.clear()
         self.undo_stack.clear()
+        self.paint_stash.clear()
+        self.layout = None
         self.update_reset_btn()
         name = path.name if path else "Pasted image"
         self.drop.set_image(name, f"{img.width} × {img.height}   ·   Click to change", img)
@@ -864,6 +883,7 @@ class App(tk.Tk):
         self.busy = True
         self.dirty = False
         source, cutout = self.source, self.cutout
+        layout = layout_key(s)
 
         def work():
             t = time.perf_counter()
@@ -875,7 +895,7 @@ class App(tk.Tk):
                 else:
                     cut = cutout
                 result, palette = pixelize.pixelize(source, s, cutout=cut)
-                self.events.put(("rendered", (source, result, palette, time.perf_counter() - t)))
+                self.events.put(("rendered", (source, result, palette, time.perf_counter() - t, layout)))
             except Exception as e:
                 self.events.put(("render_failed", str(e)))
 
@@ -906,9 +926,9 @@ class App(tk.Tk):
                 elif kind == "rendered":
                     self.busy = False
                     self.show_busy(False)
-                    src, result, palette, secs = data
+                    src, result, palette, secs, layout = data
                     if src is self.source:
-                        self.show_result(result, palette, secs)
+                        self.show_result(result, palette, secs, layout)
                     if self.dirty or src is not self.source:
                         self.render()
                 elif kind == "render_failed":
@@ -929,21 +949,63 @@ class App(tk.Tk):
             pass
         self.after(50, self.poll)
 
-    def show_result(self, result, palette, secs):
-        if self.result is not None and self.result.size != result.size and self.edits:
-            self.edits.clear()  # the pixel grid changed, so old edits no longer line up
-            self.undo_stack.clear()
-            self.update_reset_btn()
+    def show_result(self, result, palette, secs, layout):
+        notice = self.switch_layout(layout)
         if self.result is None and palette:
             self.brush = palette[0]  # darkest colour: a sensible first pen
             self.draw_brush()
         self.result, self.palette = result, palette
+        self.match_swaps()
         self.preview.show(result=self.final())
         self.info_text = (f"{result.width} × {result.height}   ·   {len(palette)} colours   ·   "
                           f"{secs * 1000:.0f} ms")
-        self.info_label.config(text=self.info_text, fg=TEXT)
+        self.info_label.config(text=notice or self.info_text, fg=WARN if notice else TEXT)
         self.draw_swatches()
+        self.update_reset_btn()
         self.save_btn.config(state="normal")
+
+    def switch_layout(self, layout):
+        """Pencil edits are pinned to pixel positions, so they only apply to renders with the same layout.
+
+        When the layout changes, the current edits are set aside (not lost) and any edits made earlier
+        for the new layout come back. Returns a notice for the info line, or None.
+        """
+        if layout == self.layout:
+            return None
+        had_paint = bool(self.edits or self.undo_stack)
+        if self.layout is not None and had_paint:
+            self.paint_stash[self.layout] = (self.edits, self.undo_stack)
+        self.edits, self.undo_stack = self.paint_stash.pop(layout, ({}, []))
+        self.stroke = None
+        self.layout = layout
+        if self.edits:
+            return "Restored your paint for this size and framing"
+        if had_paint:
+            return "Size or framing changed: your paint is set aside and returns if you switch back"
+        return None
+
+    def match_swaps(self):
+        """Point the user's colour swaps at the current palette.
+
+        A re-render (especially with the auto palette) can shift colours slightly, so each swap follows
+        the nearest new colour within SWAP_MATCH in OKLab, one swap per colour, closest first. Swaps with
+        no close colour stay remembered and reapply if their colour comes back.
+        """
+        self.color_map, self.swap_origin = {}, {}
+        if not self.color_swaps or not self.palette:
+            return
+        keys = list(self.color_swaps)
+        old = pixelize.to_oklab(np.array(keys, dtype=np.float64))
+        new = pixelize.to_oklab(np.array(self.palette, dtype=np.float64))
+        dist = np.sqrt(((old[:, None] - new[None]) ** 2).sum(-1))
+        used = set()
+        for ki, pi in sorted(zip(*np.nonzero(dist < SWAP_MATCH)), key=lambda kp: dist[kp]):
+            rgb = self.palette[pi]
+            if rgb in self.color_map or ki in used:
+                continue
+            used.add(ki)
+            self.color_map[rgb] = self.color_swaps[keys[ki]]
+            self.swap_origin[rgb] = keys[ki]
 
     def final(self):
         """The rendered image with the user's palette swaps and pencil edits applied."""
@@ -1009,22 +1071,23 @@ class App(tk.Tk):
         if not chosen:
             return
         new = pixelize.parse_hex(chosen)
-        if new == rgb:
-            self.color_map.pop(rgb, None)
-        else:
-            self.color_map[rgb] = new
+        self.color_swaps.pop(self.swap_origin.get(rgb, rgb), None)
+        if new != rgb:
+            self.color_swaps[rgb] = new
         self.apply_colors()
 
     def reset_swatch_color(self, event):
         rgb = self.swatch_at(event.x)
-        if rgb is not None and self.color_map.pop(rgb, None) is not None:
+        if rgb is not None and rgb in self.color_map:
+            self.color_swaps.pop(self.swap_origin[rgb], None)
             self.apply_colors()
 
     def reset_colors(self):
-        self.color_map.clear()
+        self.color_swaps.clear()
         self.apply_colors()
 
     def apply_colors(self):
+        self.match_swaps()
         if self.result is not None:
             self.preview.show(result=self.final())
         self.draw_swatches()
