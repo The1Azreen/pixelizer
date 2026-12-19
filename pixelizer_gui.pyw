@@ -407,7 +407,7 @@ class App(tk.Tk):
         self.swap_origin = {}     # palette rgb -> the color_swaps key it was matched from
         self.layout = None        # layout key of the shown result; edits belong to it
         self.paint_stash = {}     # layout key -> (edits, undo_stack) set aside when the layout changed
-        self.swatch_hits = []     # (x0, x1, original rgb) for each drawn swatch
+        self.swatch_hits = []     # (x0, y0, x1, y1, original rgb) for each drawn swatch
         self.edits = {}           # pencil/eraser edits on top of the render: {(col, row): rgba or ERASE}
         self.result_bg = ""       # background setting the shown result was rendered with
         self.undo_stack = []      # one {(col, row): previous edit or None} per stroke
@@ -764,7 +764,9 @@ class App(tk.Tk):
 
     def refresh_ai(self):
         ok, msg = pixelize.cutout_status()
-        missing_model = not pixelize.CUTOUT_MODEL.is_file()
+        missing_model = not setup_tools.is_installed()
+        if ok and missing_model:  # a file is there but it's damaged or not the expected model
+            ok, msg = False, "AI model file is damaged; reinstall it"
         self.ai_pill.dot.config(fg=GOOD if ok else WARN)
         self.ai_pill.text.config(text=msg)
         if missing_model and "onnxruntime" not in msg:
@@ -1027,28 +1029,37 @@ class App(tk.Tk):
         c = self.swatches
         c.delete("all")
         self.swatch_hits = []
-        gap, w = px(3), c.winfo_width()
-        # Shrink swatches when space is tight so every colour stays clickable (down to a small minimum).
-        size = max(px(7), min(px(14), (w + gap) // max(1, len(self.palette)) - gap))
-        fit = max(1, (w + gap) // (size + gap))
-        colors = self.palette[:fit]
-        x = w - len(colors) * (size + gap) + gap
-        y = (c.winfo_height() - size) // 2
-        for rgb in colors:
+        gap, w, n = px(3), c.winfo_width(), len(self.palette)
+        # Shrink swatches a little when space is tight, then wrap onto more rows rather than hiding
+        # colours: every colour must stay visible and clickable. Rows are right-aligned.
+        size = max(px(10), min(px(14), (w + gap) // max(1, n) - gap))
+        cols = max(1, (w + gap) // (size + gap))
+        rows = max(1, -(-n // cols))
+        height = max(px(18), rows * (size + gap) - gap)
+        if int(c.cget("height")) != height:
+            c.config(height=height)  # triggers <Configure> once more; the size is stable after that
+        top = (height - (rows * (size + gap) - gap)) // 2
+        for i, rgb in enumerate(self.palette):
+            row, col = divmod(i, cols)
+            in_row = min(cols, n - row * cols)
+            x = w - in_row * (size + gap) + gap + col * (size + gap)
+            y = top + row * (size + gap)
             shown = self.color_map.get(rgb, rgb)
             changed = shown != rgb
             c.create_rectangle(x, y, x + size - 1, y + size - 1, fill="#" + pixelize.to_hex(shown),
                                outline=ACCENT_HOVER if changed else BORDER, width=2 if changed else 1)
-            self.swatch_hits.append((x, x + size, rgb))
-            x += size + gap
+            self.swatch_hits.append((x, y, x + size, y + size, rgb))
 
     # ---------- palette swaps ----------
 
-    def swatch_at(self, x):
-        return next((rgb for x0, x1, rgb in self.swatch_hits if x0 - 1 <= x <= x1 + 1), None)
+    def swatch_at(self, event):
+        """Palette colour under the pointer (gaps count towards the nearest swatch), or None."""
+        x, y = event.x, event.y
+        return next((rgb for x0, y0, x1, y1, rgb in self.swatch_hits
+                     if x0 - 1 <= x <= x1 + 1 and y0 - 1 <= y <= y1 + 1), None)
 
     def hover_swatch(self, event):
-        rgb = self.swatch_at(event.x) if event else None
+        rgb = self.swatch_at(event) if event else None
         self.swatches.config(cursor="hand2" if rgb else "")
         if rgb is None:
             if self.info_text and self.result is not None:
@@ -1065,7 +1076,7 @@ class App(tk.Tk):
         self.info_label.config(text=text, fg=ACCENT_HOVER)
 
     def pick_swatch_color(self, event):
-        rgb = self.swatch_at(event.x)
+        rgb = self.swatch_at(event)
         if rgb is None:
             return
         if self.tool_var.get() == "pencil":
@@ -1082,7 +1093,7 @@ class App(tk.Tk):
         self.apply_colors()
 
     def reset_swatch_color(self, event):
-        rgb = self.swatch_at(event.x)
+        rgb = self.swatch_at(event)
         if rgb is not None and rgb in self.color_map:
             self.color_swaps.pop(self.swap_origin[rgb], None)
             self.apply_colors()
