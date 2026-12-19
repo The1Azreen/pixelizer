@@ -6,6 +6,7 @@ Rendering runs in-process on a worker thread; icon-sized images take millisecond
 """
 
 import ctypes
+import math
 import os
 import queue
 import subprocess
@@ -246,15 +247,9 @@ def line_points(a, b):
 
 def checker(w, h, cell):
     """Dark checkerboard image used behind transparent pixels."""
-    tile = Image.new("RGB", (cell * 2, cell * 2), CHECK_A)
-    d = ImageDraw.Draw(tile)
-    d.rectangle((cell, 0, cell * 2 - 1, cell - 1), fill=CHECK_B)
-    d.rectangle((0, cell, cell - 1, cell * 2 - 1), fill=CHECK_B)
-    out = Image.new("RGB", (w, h))
-    for y in range(0, h, cell * 2):
-        for x in range(0, w, cell * 2):
-            out.paste(tile, (x, y))
-    return out.convert("RGBA")
+    odd = (np.arange(h)[:, None] // cell + np.arange(w)[None, :] // cell) % 2 == 1
+    colors = np.array([(*CHECK_A, 255), (*CHECK_B, 255)], dtype=np.uint8)
+    return Image.fromarray(colors[odd.astype(np.uint8)], "RGBA")
 
 
 def setup_style(root):
@@ -402,7 +397,14 @@ class DropZone(tk.Canvas):
 
 
 class Preview(tk.Canvas):
-    """Shows the pixelized result (integer zoom, optional grid) or the original."""
+    """Shows the pixelized result (optional grid) or the original, with zoom and pan.
+
+    The view is kept as a zoom relative to "fit" plus the image point at the centre (as fractions),
+    so it survives window resizes and re-renders, and the original shows the same area as the result.
+    Only the visible part of the image is scaled, so deep zoom costs no more than the window size.
+    """
+
+    STEPS = (1 / 8, 1 / 6, 1 / 4, 1 / 3, 1 / 2, 2 / 3, 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64)
 
     def __init__(self, parent):
         super().__init__(parent, width=px(300), height=px(300), bg=FIELD, highlightthickness=1,
@@ -412,29 +414,44 @@ class Preview(tk.Canvas):
         self.mode = "result"
         self.grid = False
         self.photo = None
-        self.zoom = 1
-        self.origin = (0, 0)     # canvas position of the result's top-left pixel
-        self.drawn = (1, 1)      # on-screen size of the drawn result
+        self.zoom = 1            # screen pixels per image pixel
+        self.fit = 1             # the zoom that fits the image in the preview
+        self.rel = None          # zoom relative to fit; None follows fit
+        self.center = (0.5, 0.5)  # image point at the preview centre, as fractions
+        self.origin = (0, 0)     # canvas position of the image's top-left pixel
+        self.drawn = (1, 1)      # on-screen size of the whole image at this zoom
         self.painting = False    # show the grid while a paint tool is active
+        self.tool_cursor = ""
+        self.pan_from = None
+        self.wheel = 0
+        self._pending = None
         self._checker = (None, None)
+        self.badge = tk.Label(self, bg=CARD, fg=TEXT, font=(UI, 9), padx=px(8), pady=px(3), cursor="hand2")
+        self.badge.bind("<Button-1>", lambda e: self.reset_view())
         self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<MouseWheel>", self.on_wheel)
+        self.bind("<Button-2>", self.pan_start)
+        self.bind("<B2-Motion>", self.pan_move)
+        self.bind("<ButtonRelease-2>", self.pan_end)
 
     def pixel_at(self, x, y):
-        """Result pixel (col, row) under canvas point x, y, or None."""
+        """Image pixel (col, row) under canvas point x, y, or None."""
         if self.mode != "result" or self.result is None:
             return None
-        # Map through the drawn size, which works for integer zoom and for results shrunk to fit.
-        (bw, bh), (ox, oy) = self.drawn, self.origin
-        if x < ox or y < oy or x >= ox + bw or y >= oy + bh:
-            return None
-        col, row = (x - ox) * self.result.width // bw, (y - oy) * self.result.height // bh
-        return int(col), int(row)
+        ox, oy = self.origin
+        col, row = math.floor((x - ox) / self.zoom), math.floor((y - oy) / self.zoom)
+        if 0 <= col < self.result.width and 0 <= row < self.result.height:
+            return col, row
+        return None
 
-    def checker(self, w, h, cell):
-        key = (w, h, cell)
-        if self._checker[0] != key:
-            self._checker = (key, checker(w, h, cell))
-        return self._checker[1].copy()
+    def checker(self, w, h, cell, dx=0, dy=0):
+        """Checkerboard of size w x h whose squares line up with the image's own origin."""
+        key, board = self._checker
+        if key != cell or board.width < w + 2 * cell or board.height < h + 2 * cell:
+            board = checker(max(w + 2 * cell, px(1200)), max(h + 2 * cell, px(900)), cell)
+            self._checker = (cell, board)
+        ax, ay = dx % (2 * cell), dy % (2 * cell)
+        return board.crop((ax, ay, ax + w, ay + h))
 
     def show(self, result=None, original=None):
         if result is not None:
@@ -447,47 +464,167 @@ class Preview(tk.Canvas):
         self.result = None
         self.draw()
 
+    # ---------- zoom and pan ----------
+
+    def image(self):
+        return self.result if self.mode == "result" else self.original
+
+    def scales(self, img, w, h):
+        """(fit, zoom) for img in a w x h preview. Pixel art gets whole-number zoom from 1x up."""
+        fit = min(int(w * 0.9) / img.width, int(h * 0.9) / img.height)
+        if self.mode == "result" and fit >= 1:
+            fit = int(fit)
+        top = max(fit, px(64))
+        z = fit if self.rel is None else min(top, fit * self.rel)
+        if self.mode == "result" and z >= 1:
+            z = round(z)
+        return fit, max(z, fit)
+
+    def zoom_to(self, z, x=None, y=None):
+        """Zoom to z screen pixels per image pixel, keeping canvas point x, y (default: centre) still."""
+        img = self.image()
+        w, h = self.winfo_width(), self.winfo_height()
+        if img is None or w < 20 or h < 20:
+            return
+        fit, now = self.scales(img, w, h)
+        top = max(fit, px(64))
+        z = min(z, top)
+        if z <= fit * 1.0001:
+            self.reset_view()
+            return
+        x = w / 2 if x is None else x
+        y = h / 2 if y is None else y
+        ox, oy = self.origin
+        # The image point under (x, y) stays under it.
+        ix, iy = (x - ox) / now, (y - oy) / now
+        nx, ny = x - ix * z, y - iy * z
+        self.center = ((w / 2 - nx) / (img.width * z), (h / 2 - ny) / (img.height * z))
+        self.rel = z / fit
+        self.draw()
+
+    def step(self, direction, x=None, y=None):
+        img = self.image()
+        if img is None:
+            return
+        _, now = self.scales(img, self.winfo_width(), self.winfo_height())
+        if direction > 0:
+            z = next((s for s in self.STEPS if s > now * 1.001), self.STEPS[-1])
+        else:
+            z = next((s for s in reversed(self.STEPS) if s < now / 1.001), 0)
+        self.zoom_to(z, x, y)
+
+    def reset_view(self):
+        self.rel = None
+        self.center = (0.5, 0.5)
+        self.draw()
+
+    def on_wheel(self, event):
+        # Add up small touchpad deltas so one notch of a wheel is one zoom step.
+        self.wheel += event.delta
+        while abs(self.wheel) >= 120:
+            d = 1 if self.wheel > 0 else -1
+            self.wheel -= 120 * d
+            self.step(d, event.x, event.y)
+        return "break"
+
+    def pan_start(self, event):
+        self.pan_from = (event.x, event.y)
+        if self.rel is not None:
+            self.config(cursor="fleur")
+
+    def pan_move(self, event):
+        img = self.image()
+        if self.pan_from is None or img is None or self.rel is None:
+            return
+        dx, dy = event.x - self.pan_from[0], event.y - self.pan_from[1]
+        self.pan_from = (event.x, event.y)
+        cx, cy = self.center
+        self.center = (cx - dx / (img.width * self.zoom), cy - dy / (img.height * self.zoom))
+        if self._pending is None:  # draw once per idle, not once per mouse event
+            self._pending = self.after_idle(self._redraw)
+
+    def _redraw(self):
+        self._pending = None
+        self.draw()
+
+    def pan_end(self, event=None):
+        self.pan_from = None
+        self.update_cursor()
+
+    def update_cursor(self):
+        cursor = self.tool_cursor or ("fleur" if self.rel is not None else "")
+        try:
+            self.config(cursor=cursor)
+        except tk.TclError:  # cursor name not available on this platform
+            self.config(cursor="crosshair")
+
+    # ---------- drawing ----------
+
     def draw(self):
+        if self._pending is not None:
+            self.after_cancel(self._pending)
+            self._pending = None
         self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
-        if w < 20 or h < 20:
+        img = self.image()
+        if w < 20 or h < 20 or img is None:
+            self.badge.place_forget()
+            if w >= 20 and h >= 20:
+                self.draw_empty(w, h)
             return
-        img = self.result if self.mode == "result" else self.original
-        if img is None:
-            self.draw_empty(w, h)
+        fit, z = self.scales(img, w, h)
+        self.fit, self.zoom = fit, z
+        if z <= fit * 1.0001:
+            self.rel, self.center = None, (0.5, 0.5)
+        W, H = img.size
+        dw, dh = W * z, H * z
+
+        def place(span, size, c):
+            if span <= size:  # fits: centre it
+                return round((size - span) / 2), 0.5
+            o = round(min(0, max(size - span, size / 2 - c * span)))
+            return o, (size / 2 - o) / span
+
+        (ox, cx), (oy, cy) = place(dw, w, self.center[0]), place(dh, h, self.center[1])
+        if self.rel is not None:
+            self.center = (cx, cy)
+        self.origin, self.drawn = (ox, oy), (round(dw), round(dh))
+
+        # Only the part of the image inside the preview.
+        x0, y0 = max(0, math.floor(-ox / z)), max(0, math.floor(-oy / z))
+        x1, y1 = min(W, math.ceil((w - ox) / z)), min(H, math.ceil((h - oy) / z))
+        if x1 <= x0 or y1 <= y0:
             return
-        aw, ah = int(w * 0.9), int(h * 0.9)
+        part = img.crop((x0, y0, x1, y1))
+        size = (max(1, round((x1 - x0) * z)), max(1, round((y1 - y0) * z)))
         if self.mode == "result":
-            z = min(aw // img.width, ah // img.height)
             if z >= 1:
-                self.zoom = z
-                big = img.resize((img.width * z, img.height * z), Image.Resampling.NEAREST)
-                cell = max(px(6), z)
-            else:
-                # Larger than the preview: shrink to fit (averaging, so no pixels just vanish).
-                ratio = min(aw / img.width, ah / img.height)
-                self.zoom = ratio
-                big = img.convert("RGBa").resize(
-                    (max(1, round(img.width * ratio)), max(1, round(img.height * ratio))),
-                    Image.Resampling.BOX).convert("RGBA")
-                cell = px(6)
+                big = part.resize(size, Image.Resampling.NEAREST)
+            else:  # shrink by averaging, so no pixels just vanish
+                big = part.convert("RGBa").resize(size, Image.Resampling.BOX).convert("RGBA")
+            cell = max(px(6), z) if z >= 1 else px(6)
         else:
-            ratio = min(aw / img.width, ah / img.height)
-            big = img.resize((max(1, round(img.width * ratio)), max(1, round(img.height * ratio))),
-                             Image.Resampling.LANCZOS)
+            method = Image.Resampling.NEAREST if z >= 2 else Image.Resampling.LANCZOS
+            big = part.resize(size, method)
             cell = px(8)
-        canvas = self.checker(big.width, big.height, cell)
+        cell = int(cell)
+        sx, sy = round(x0 * z), round(y0 * z)
+        canvas = self.checker(big.width, big.height, cell, sx, sy)
         canvas.alpha_composite(big.convert("RGBA"))
-        if self.mode == "result" and (self.grid or self.painting) and self.zoom >= 6:
+        if self.mode == "result" and (self.grid or self.painting) and z >= 6:
             d = ImageDraw.Draw(canvas, "RGBA")
-            for x in range(0, big.width + 1, self.zoom):
+            for x in range(0, big.width + 1, z):
                 d.line((x, 0, x, big.height), fill=(0, 0, 0, 70))
-            for y in range(0, big.height + 1, self.zoom):
+            for y in range(0, big.height + 1, z):
                 d.line((0, y, big.width, y), fill=(0, 0, 0, 70))
         self.photo = ImageTk.PhotoImage(canvas)
-        self.drawn = big.size
-        self.origin = (w // 2 - big.width // 2, h // 2 - big.height // 2)
-        self.create_image(*self.origin, image=self.photo, anchor="nw")
+        self.create_image(ox + sx, oy + sy, image=self.photo, anchor="nw")
+        if self.rel is None:
+            self.badge.place_forget()
+        else:
+            self.badge.config(text=f"{z * 100:.0f}%   ·   Fit")
+            self.badge.place(relx=1, rely=1, x=-px(8), y=-px(8), anchor="se")
+        self.update_cursor()
 
     def draw_empty(self, w, h):
         cell = px(9)
@@ -590,6 +727,11 @@ class App(tk.Tk):
         self.bind_all("<Control-Z>", self.undo_or_redo)  # Ctrl+Shift+Z, or Ctrl+Z with Caps Lock
         self.bind_all("<Control-y>", lambda e: self.redo())
         self.bind_all("<Control-Y>", lambda e: self.redo())
+        for key in ("plus", "equal", "KP_Add"):
+            self.bind_all(f"<Control-{key}>", lambda e: self.preview.step(1))
+        for key in ("minus", "KP_Subtract"):
+            self.bind_all(f"<Control-{key}>", lambda e: self.preview.step(-1))
+        self.bind_all("<Control-0>", lambda e: self.preview.reset_view())
         self.tool_var.trace_add("write", lambda *_: self.update_tool())
         self.after(50, self.poll)
         if initial:
@@ -991,6 +1133,7 @@ class App(tk.Tk):
         self.update_reset_btn()
         name = path.name if path else "Pasted image"
         self.drop.set_image(name, f"{img.width} × {img.height}   ·   Click to change", img)
+        self.preview.rel = None  # a new picture starts fitted
         self.preview.show(original=img)
         self.saved_path = None
         self.folder_btn.config(state="disabled")
@@ -1279,11 +1422,7 @@ class App(tk.Tk):
         if tool != "view" and self.view_var.get() != "result":
             self.view_var.set("result")
         self.preview.painting = tool != "view"
-        cursor = {"pencil": "pencil", "fill": "spraycan", "eraser": "dotbox"}.get(tool, "")
-        try:
-            self.preview.config(cursor=cursor)
-        except tk.TclError:  # cursor name not available on this platform
-            self.preview.config(cursor="crosshair")
+        self.preview.tool_cursor = {"pencil": "pencil", "fill": "spraycan", "eraser": "dotbox"}.get(tool, "")
         self.preview.draw()
 
     def draw_brush(self):
@@ -1314,7 +1453,10 @@ class App(tk.Tk):
             self.set_brush((r, g, b))
 
     def paint_start(self, event):
-        if self.tool_var.get() == "view" or self.result is None:
+        if self.tool_var.get() == "view":
+            self.preview.pan_start(event)  # with View, a left drag moves a zoomed-in picture
+            return
+        if self.result is None:
             return
         if self.tool_var.get() == "fill":
             self.fill(event)
@@ -1324,6 +1466,9 @@ class App(tk.Tk):
         self.paint_move(event)
 
     def paint_move(self, event):
+        if self.preview.pan_from is not None:
+            self.preview.pan_move(event)
+            return
         if self.stroke is None:
             return
         xy = self.preview.pixel_at(event.x, event.y)
@@ -1345,6 +1490,8 @@ class App(tk.Tk):
             self.preview.show(result=self.final())
 
     def paint_end(self, event):
+        if self.preview.pan_from is not None:
+            self.preview.pan_end()
         if self.stroke:
             self.push_step(self.stroke)
         self.stroke = None
