@@ -40,6 +40,7 @@ Double-click **`pixelizer_gui.pyw`** (or run `python pixelizer_gui.pyw`). Pick a
 - **Zoom**: scroll over the preview to zoom in on the spot under the mouse (or **Ctrl+=** / **Ctrl+-**), and drag with the middle mouse button, or with the left one in **View**, to move around. **Ctrl+0** or the zoom badge in the corner fits the whole picture again. The zoom is kept while you tweak settings, and **Original** shows the same area.
 - **Pencil**: switch the preview to **Pencil** or **Eraser** to edit single pixels; drag to draw lines. **Fill** paints the whole connected area of the colour you click. Click the colour square next to the tools to pick any colour, click a swatch to paint with a palette colour, or right-click a pixel to pick up its colour. **Ctrl+Z** undoes a stroke or fill and **Ctrl+Y** (or **Ctrl+Shift+Z**) redoes it; **Clear paint** removes all edits, and can be undone too. With a background colour set, the eraser paints that colour instead of making a hole. Edits are kept while you tweak colours and are included when you save; changing the size or framing sets them aside, and they come back if you switch back.
 - **Export**: PNG, ICO (every size from 16 to 256 px with hard edges, ready for Windows shortcuts), GIF or lossless WebP, enlarged 1× to 16×.
+- **Batch**: **Batch…** converts many images at once with the current settings, format and export scale: pick the images, then a folder to save them in. The button shows progress and stops the batch if you click it again. With a fixed palette your colour swaps apply to every image; pencil edits belong to the open picture only.
 
 If the AI model isn't installed yet, the app shows an **Install AI model** button.
 
@@ -63,9 +64,24 @@ python pixelize.py logo.png -s 32 -o logo.ico         # multi-size Windows icon
 python pixelize.py cat.jpg -s 48 --remove-bg --outline --scale 8
 ```
 
+### Batch
+
+Give several files, a folder or a wildcard to convert them all with the same settings:
+
+```
+python pixelize.py photos/                            # -> photos/pixelized/<name>_32x32.png
+python pixelize.py photos/ -r -s 64 -o sprites/       # subfolders too, same layout under sprites/
+python pixelize.py "icons/*.png" -s 32 -f ico -o out/ # every PNG as a Windows icon
+python pixelize.py a.jpg b.jpg c.jpg --palette pico-8 -o out/
+```
+
+Each image gets its own line as it finishes. A file that can't be converted is reported and skipped, and the exit code is 1 if any failed. Results go next to each named file, or in a `pixelized` folder inside each folder given, unless `-o` names an output folder (created if needed). A folder's `pixelized` results are never picked up again as input, and names that would clash get a number (`a_32x32_2.png`).
+
 | Option | Meaning |
 |---|---|
-| `-o, --output` | Output file; extension picks the format (`.png .ico .gif .webp .bmp`) |
+| `-o, --output` | Output file; extension picks the format (`.png .ico .gif .webp .bmp`). Or an output folder |
+| `-f, --format` | Format for files named automatically: `png` (default), `ico`, `gif`, `webp` or `bmp` |
+| `-r, --recursive` | Include images in subfolders of input folders |
 | `-s, --size` | `N` (square), `WxH`, `Wx` or `xH` (keep aspect). Default 32 |
 | `-p, --pixel-size` | Instead of `--size`: source pixels per output pixel |
 | `--fit` | `fit` (pad), `crop` or `stretch` when the aspect ratio differs |

@@ -670,6 +670,8 @@ class App(tk.Tk):
         self.result = None
         self.palette = []
         self.color_swaps = {}     # swaps the user chose by clicking swatches: {old rgb: new rgb}
+        self.batch_stop = None    # threading.Event while a batch runs
+        self.notice = None        # message to show after the next render
         self.color_map = {}       # those swaps matched onto the current palette: {palette rgb: new rgb}
         self.swap_origin = {}     # palette rgb -> the color_swaps key it was matched from
         self.layout = None        # layout key of the shown result; edits belong to it
@@ -971,6 +973,8 @@ class App(tk.Tk):
         self.folder_btn = ttk.Button(actions, text="Show in folder", style="Card.TButton", command=self.show_folder,
                                      state="disabled")
         self.folder_btn.pack(side="right", padx=(0, px(10)))
+        self.batch_btn = ttk.Button(actions, text="Batch…", style="Card.TButton", command=self.batch)
+        self.batch_btn.pack(side="right", padx=(0, px(10)))
         # Packed last so Save and Show in folder always keep their width; the hint wraps in what's left.
         self.save_hint.pack(side="left", fill="x", expand=True, padx=(0, px(12)))
         self.save_hint.bind("<Configure>", lambda e: self.save_hint.config(wraplength=max(px(80), e.width)))
@@ -1100,6 +1104,8 @@ class App(tk.Tk):
         images = [Path(p) for p in paths if Path(p).suffix.lower() in pixelize.IMAGE_TYPES and Path(p).is_file()]
         if images:
             self.load_path(images[0])
+            if len(images) > 1:  # shown once the picture has rendered
+                self.notice = f"Opened {images[0].name}.  To convert all {len(images)}, use Batch…"
             return
         if len(paths) == 1 and Path(paths[0]).is_dir():
             problem = "That's a folder, not an image."
@@ -1238,6 +1244,11 @@ class App(tk.Tk):
                     self.info_label.config(text=f"Failed: {data}", fg=BAD)
                     if self.dirty:
                         self.render()
+                elif kind == "batch":
+                    i, n, name = data
+                    self.batch_btn.config(text=f"Stop  {i}/{n}")
+                elif kind == "batch_done":
+                    self.batch_finished(*data)
                 elif kind == "drop":
                     self.open_files(data)
                 elif kind == "install":
@@ -1253,7 +1264,8 @@ class App(tk.Tk):
         self.after(50, self.poll)
 
     def show_result(self, result, palette, secs, layout):
-        notice = self.switch_layout(layout)
+        notice = self.switch_layout(layout) or self.notice
+        self.notice = None
         if self.result is None and palette:
             self.brush = palette[0]  # darkest colour: a sensible first pen
             self.draw_brush()
@@ -1596,6 +1608,79 @@ class App(tk.Tk):
         self.saved_path = path
         self.folder_btn.config(state="normal")
         self.info_label.config(text=f"Saved  →  {path.name}", fg=GOOD)
+
+    # ---------- batch ----------
+
+    def batch(self):
+        """Convert many images with the current settings and export choices."""
+        if self.batch_stop is not None:  # running: the button stops it after the current image
+            self.batch_stop.set()
+            self.batch_btn.config(text="Stopping…", state="disabled")
+            return
+        try:
+            s = self.settings()
+        except ValueError:
+            messagebox.showerror("Batch", "Set an output size first.", parent=self)
+            return
+        start = self.source_path.parent if self.source_path else Path.home()
+        files = filedialog.askopenfilenames(parent=self, title="Choose the images to convert",
+                                            initialdir=str(start), filetypes=IMAGE_TYPES)
+        if not files:
+            return
+        paths = [Path(f) for f in files]
+        folder = filedialog.askdirectory(parent=self, title="Choose where to save the pixel art",
+                                         initialdir=str(paths[0].parent), mustexist=False)
+        if not folder:
+            return
+        folder = Path(folder)
+        ext = "." + self.format_var.get()
+        scale = 1 if ext == ".ico" else int(self.scale_var.get())
+        # Colour swaps carry over only with a fixed palette, where every picture shares the colours.
+        # Pencil edits belong to this picture alone.
+        mapping = dict(self.color_map) if s.palette != "auto" else {}
+        stop = self.batch_stop = threading.Event()
+        self.batch_btn.config(text=f"Stop  1/{len(paths)}")
+
+        def work():
+            saved, failed, taken = [], [], set()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self.events.put(("batch_done", ([], [(folder, f"can't create the folder: {e.strerror or e}")],
+                                                len(paths), folder, False)))
+                return
+            for i, src in enumerate(paths, 1):
+                if stop.is_set():
+                    break
+                self.events.put(("batch", (i, len(paths), src.name)))
+                try:
+                    saved.append(pixelize.run_one(src, s, mapping, scale, folder=folder, ext=ext, taken=taken)[3])
+                except pixelize.Failed as e:
+                    failed.append((src, str(e)))
+                except Exception as e:  # one odd file shouldn't stop the rest
+                    failed.append((src, f"{src.name}: {e.__class__.__name__}: {e}"))
+            self.events.put(("batch_done", (saved, failed, len(paths), folder, stop.is_set())))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def batch_finished(self, saved, failed, n, folder, stopped):
+        self.batch_stop = None
+        self.batch_btn.config(text="Batch…", state="normal")
+        if saved:
+            self.saved_path = saved[0]
+            self.folder_btn.config(state="normal")
+        text = f"Batch: {len(saved)} of {n} saved to {folder.name or folder}"
+        if stopped:
+            text += ", stopped"
+        if failed:
+            text += f", {len(failed)} failed"
+        self.info_label.config(text=text, fg=WARN if failed or stopped else GOOD)
+        if failed:
+            lines = [msg for _, msg in failed[:8]]
+            if len(failed) > 8:
+                lines.append(f"…and {len(failed) - 8} more")
+            messagebox.showwarning("Batch", f"{len(failed)} of {n} couldn't be converted:\n\n" + "\n".join(lines),
+                                   parent=self)
 
     def show_folder(self):
         if self.saved_path and self.saved_path.exists():

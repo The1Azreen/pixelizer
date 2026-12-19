@@ -12,6 +12,7 @@ muddy. Optional dithering, outlines and AI background removal finish the look.
 """
 
 import argparse
+import glob
 import sys
 import time
 from dataclasses import dataclass
@@ -564,6 +565,68 @@ def default_output(src, img, ext=".png"):
     return src.with_name(f"{src.stem}_{img.width}x{img.height}{ext}")
 
 
+# ---------- batch ----------
+
+BATCH_FOLDER = "pixelized"  # where a folder's results go by default, inside that folder
+
+
+def find_images(paths, recursive=False, skip=()):
+    """Expand files, folders and wildcards into [(image, folder)], in a stable order.
+
+    folder is the folder the image was found by searching (None for files named directly or by
+    wildcard), so results can mirror the layout below it. Folders in skip (such as output folders)
+    are never searched. Raises ValueError for a path that doesn't exist or a folder with no images.
+    """
+    skip = {Path(p).resolve() for p in skip}
+    found, seen, matched = [], set(), 0
+
+    def add(path, folder):
+        nonlocal matched
+        matched += 1
+        key = path.resolve()
+        if key not in seen:
+            seen.add(key)
+            found.append((path, folder))
+
+    for raw in paths:
+        path = Path(raw)
+        if not path.exists() and any(c in str(raw) for c in "*?["):
+            # Windows shells pass wildcards through unexpanded.
+            matches = sorted((Path(m) for m in glob.glob(str(raw), recursive=True)),
+                             key=lambda p: str(p).lower())
+            matches = [m for m in matches if m.is_file() and m.suffix.lower() in IMAGE_TYPES]
+            if not matches:
+                raise ValueError(f"no images match {raw}")
+            for m in matches:
+                add(m, None)
+        elif path.is_dir():
+            before = matched
+            pattern = "**/*" if recursive else "*"
+            for p in sorted(path.glob(pattern), key=lambda p: str(p).lower()):
+                if not p.is_file() or p.suffix.lower() not in IMAGE_TYPES:
+                    continue
+                if any(parent.resolve() in skip for parent in p.parents):
+                    continue
+                add(p, path)
+            if matched == before:
+                raise ValueError(f"no images in {path}" + ("" if recursive else " (use -r to include subfolders)"))
+        elif path.is_file():
+            add(path, None)
+        else:
+            raise ValueError(f"{path} not found")
+    return found
+
+
+def unique_output(folder, src, img, ext, taken):
+    """<folder>/<name>_<W>x<H><ext>, numbered if this batch already wrote that name."""
+    base = f"{Path(src).stem}_{img.width}x{img.height}"
+    out, n = Path(folder) / f"{base}{ext}", 2
+    while str(out).lower() in taken:
+        out, n = Path(folder) / f"{base}_{n}{ext}", n + 1
+    taken.add(str(out).lower())
+    return out
+
+
 # ---------- CLI ----------
 
 def parse_size(text):
@@ -616,9 +679,13 @@ def build_parser():
         description="Turn an image into retro pixel art.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="palettes: auto, " + ", ".join(PALETTES))
-    p.add_argument("input", help="Image file")
-    p.add_argument("-o", "--output", help="Output file; extension picks the format "
-                                          "(.png .ico .gif .webp .bmp). Default: <input>_<W>x<H>.png")
+    p.add_argument("input", nargs="+", help="Image files, folders or wildcards such as *.jpg")
+    p.add_argument("-o", "--output", help="Output file (its extension picks the format: .png .ico .gif .webp .bmp) "
+                                          "or output folder. Default: <input>_<W>x<H>.png next to each image, "
+                                          f"and a '{BATCH_FOLDER}' folder inside each input folder")
+    p.add_argument("-f", "--format", choices=[e[1:] for e in SAVE_TYPES], default="png",
+                   help="Format for files named automatically. Default png")
+    p.add_argument("-r", "--recursive", action="store_true", help="Include images in subfolders of input folders")
     p.add_argument("-s", "--size", type=parse_size,
                    help="Output size: N (square), WxH, Wx (keep aspect) or xH. Default 32")
     p.add_argument("-p", "--pixel-size", type=_ranged(int, 1), default=0,
@@ -644,21 +711,53 @@ def build_parser():
     return p
 
 
+class Failed(Exception):
+    """One image couldn't be made; the message says why."""
+
+
+def run_one(src, s, mapping, scale, out=None, folder=None, ext=".png", taken=None):
+    """Pixelize and save one image. out names the file, or it's named automatically in folder.
+
+    Returns (result, palette, colours of mapping not in the palette, saved path). Raises Failed."""
+    try:
+        img = load_image(src)
+    except (OSError, ValueError) as e:  # UnidentifiedImageError is an OSError
+        raise Failed(f"can't read {src} as an image ({e.__class__.__name__})")
+    try:
+        result, palette = pixelize(img, s)
+    except ValueError as e:
+        raise Failed(str(e))
+    del img
+    missing = [to_hex(c) for c in mapping if c not in palette]
+    result = recolor(result, mapping)
+    if out is None:
+        out = unique_output(src.parent if folder is None else folder, src, result, ext,
+                            set() if taken is None else taken)
+    try:
+        save(result, out, scale)
+    except ValueError as e:
+        raise Failed(str(e))
+    except OSError as e:
+        raise Failed(f"couldn't write {out}: {e.strerror or e}")
+    return result, palette, missing, out
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    src = Path(args.input)
-    if not src.exists():
-        sys.exit(f"Error: {src} not found")
-    if not src.is_file():
-        sys.exit(f"Error: {src} is not a file")
-    if args.output:
-        out = Path(args.output)
+    out = Path(args.output) if args.output else None
+    out_file = out is not None and out.suffix != "" and not out.is_dir()
+    if out_file:
         if out.suffix.lower() not in SAVE_TYPES:
-            parser.error(f"argument -o/--output: can't save {out.suffix or 'files without an extension'}; "
-                         f"use {', '.join(SAVE_TYPES)}")
+            parser.error(f"argument -o/--output: can't save {out.suffix}; use {', '.join(SAVE_TYPES)} "
+                         "(or give a folder)")
         if not out.parent.is_dir():
             sys.exit(f"Error: output folder {out.parent} does not exist")
+    single = len(args.input) == 1 and Path(args.input[0]).is_file() and (out is None or out_file)
+    if len(args.input) == 1 and not single and not Path(args.input[0]).exists() \
+            and not any(c in args.input[0] for c in "*?["):
+        sys.exit(f"Error: {args.input[0]} not found")
+
     width, height = args.size if args.size else ((0, 0) if args.pixel_size else (32, 32))
     s = Settings(width=width, height=height, pixel_size=args.pixel_size, fit=args.fit, palette=args.palette,
                  colors=args.colors, dither=args.dither, method=args.method, outline=args.outline,
@@ -670,29 +769,68 @@ def main(argv=None):
         if not ok:
             sys.exit(f"Error: {msg}")
     mapping = dict(args.recolor)
-    t = time.perf_counter()
+    ext = "." + args.format
+
+    if single:
+        src = Path(args.input[0])
+        t = time.perf_counter()
+        try:
+            result, palette, missing, saved = run_one(src, s, mapping, args.scale, out=out if out_file else None,
+                                                      ext=ext)
+        except Failed as e:
+            sys.exit(f"Error: {e}")
+        if missing:
+            print(f"Warning: not in the palette, skipped: {', '.join(missing)}", file=sys.stderr)
+        ms = (time.perf_counter() - t) * 1000
+        print(f"{result.width}x{result.height}, {len(palette)} colours, {ms:.0f} ms -> {saved}")
+        print("palette: " + " ".join(to_hex(c) for c in palette))
+        return
+
+    # ---------- batch ----------
+    if out_file:
+        parser.error("argument -o/--output: several images need an output folder, not a file name")
+    # Never feed earlier results back in.
+    skip = [Path(p) / BATCH_FOLDER for p in args.input if Path(p).is_dir()] + ([out] if out else [])
     try:
-        img = load_image(src)
-    except (OSError, ValueError) as e:  # UnidentifiedImageError is an OSError
-        sys.exit(f"Error: can't read {src} as an image ({e.__class__.__name__})")
-    try:
-        result, palette = pixelize(img, s)
+        items = find_images(args.input, recursive=args.recursive, skip=skip)
     except ValueError as e:
         sys.exit(f"Error: {e}")
-    missing = [to_hex(c) for c in mapping if c not in palette]
-    if missing:
-        print(f"Warning: not in the palette, skipped: {', '.join(missing)}", file=sys.stderr)
-    result = recolor(result, mapping)
-    out = Path(args.output) if args.output else default_output(src, result)
-    try:
-        save(result, out, args.scale)
-    except ValueError as e:
-        sys.exit(f"Error: {e}")
-    except OSError as e:
-        sys.exit(f"Error: couldn't write {out}: {e.strerror or e}")
-    ms = (time.perf_counter() - t) * 1000
-    print(f"{result.width}x{result.height}, {len(palette)} colours, {ms:.0f} ms -> {out}")
-    print("palette: " + " ".join(to_hex(c) for c in palette))
+    if out is not None:
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            sys.exit(f"Error: can't create output folder {out}: {e.strerror or e}")
+    taken, failed, n, start = set(), [], len(items), time.perf_counter()
+    digits = len(str(n))
+    for i, (src, found_in) in enumerate(items, 1):
+        if found_in is None:
+            folder = out if out is not None else src.parent
+        else:
+            folder = (out if out is not None else found_in / BATCH_FOLDER) / src.parent.relative_to(found_in)
+        t = time.perf_counter()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            result, palette, missing, saved = run_one(src, s, mapping, args.scale, folder=folder, ext=ext,
+                                                      taken=taken)
+        except KeyboardInterrupt:
+            print(f"Stopped after {i - 1} of {n}", file=sys.stderr)
+            sys.exit(130)
+        except Failed as e:
+            failed.append(src)
+            print(f"[{i:>{digits}}/{n}] Error: {e}", file=sys.stderr, flush=True)
+            continue
+        except Exception as e:  # keep going: one odd file shouldn't stop the rest
+            failed.append(src)
+            print(f"[{i:>{digits}}/{n}] Error: {src}: {e.__class__.__name__}: {e}", file=sys.stderr, flush=True)
+            continue
+        ms = (time.perf_counter() - t) * 1000
+        note = f"  (not in its palette: {', '.join(missing)})" if missing else ""
+        print(f"[{i:>{digits}}/{n}] {src} -> {saved}  {result.width}x{result.height}, "
+              f"{len(palette)} colours, {ms:.0f} ms{note}", flush=True)
+    secs = time.perf_counter() - start
+    if failed:
+        sys.exit(f"Done in {secs:.1f} s: {n - len(failed)} of {n} saved, {len(failed)} failed")
+    print(f"Done in {secs:.1f} s: {n} image{'s' if n != 1 else ''} saved")
 
 
 if __name__ == "__main__":
