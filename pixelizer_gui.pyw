@@ -279,6 +279,7 @@ class Preview(tk.Canvas):
         self.photo = None
         self.zoom = 1
         self.origin = (0, 0)     # canvas position of the result's top-left pixel
+        self.drawn = (1, 1)      # on-screen size of the drawn result
         self.painting = False    # show the grid while a paint tool is active
         self._checker = (None, None)
         self.bind("<Configure>", lambda e: self.draw())
@@ -287,10 +288,12 @@ class Preview(tk.Canvas):
         """Result pixel (col, row) under canvas point x, y, or None."""
         if self.mode != "result" or self.result is None:
             return None
-        col, row = (x - self.origin[0]) // self.zoom, (y - self.origin[1]) // self.zoom
-        if 0 <= col < self.result.width and 0 <= row < self.result.height:
-            return int(col), int(row)
-        return None
+        # Map through the drawn size, which works for integer zoom and for results shrunk to fit.
+        (bw, bh), (ox, oy) = self.drawn, self.origin
+        if x < ox or y < oy or x >= ox + bw or y >= oy + bh:
+            return None
+        col, row = (x - ox) * self.result.width // bw, (y - oy) * self.result.height // bh
+        return int(col), int(row)
 
     def checker(self, w, h, cell):
         key = (w, h, cell)
@@ -320,10 +323,19 @@ class Preview(tk.Canvas):
             return
         aw, ah = int(w * 0.9), int(h * 0.9)
         if self.mode == "result":
-            z = max(1, min(aw // img.width, ah // img.height))
-            self.zoom = z
-            big = img.resize((img.width * z, img.height * z), Image.Resampling.NEAREST)
-            cell = max(px(6), z)
+            z = min(aw // img.width, ah // img.height)
+            if z >= 1:
+                self.zoom = z
+                big = img.resize((img.width * z, img.height * z), Image.Resampling.NEAREST)
+                cell = max(px(6), z)
+            else:
+                # Larger than the preview: shrink to fit (averaging, so no pixels just vanish).
+                ratio = min(aw / img.width, ah / img.height)
+                self.zoom = ratio
+                big = img.convert("RGBa").resize(
+                    (max(1, round(img.width * ratio)), max(1, round(img.height * ratio))),
+                    Image.Resampling.BOX).convert("RGBA")
+                cell = px(6)
         else:
             ratio = min(aw / img.width, ah / img.height)
             big = img.resize((max(1, round(img.width * ratio)), max(1, round(img.height * ratio))),
@@ -338,6 +350,7 @@ class Preview(tk.Canvas):
             for y in range(0, big.height + 1, self.zoom):
                 d.line((0, y, big.width, y), fill=(0, 0, 0, 70))
         self.photo = ImageTk.PhotoImage(canvas)
+        self.drawn = big.size
         self.origin = (w // 2 - big.width // 2, h // 2 - big.height // 2)
         self.create_image(*self.origin, image=self.photo, anchor="nw")
 
@@ -786,9 +799,7 @@ class App(tk.Tk):
 
     def load_path(self, path):
         try:
-            with Image.open(path) as im:
-                im.load()
-                img = im.copy()
+            img = pixelize.load_image(path)
         except Exception as e:
             messagebox.showerror("Can't open image", f"{Path(path).name}\n\n{e}")
             return

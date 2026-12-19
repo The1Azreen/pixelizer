@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageOps
 
 # When packaged as an .exe, keep models/ next to the exe rather than in the temp unpack dir.
 ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -110,12 +110,19 @@ def parse_hex(text):
     return _hex(text)[0]
 
 
-def nearest(lab, pal_lab, chunk=200_000):
-    """Index of the nearest palette colour for each row of lab (N, 3)."""
+def nearest(lab, pal_lab, budget=4_000_000):
+    """Index of the nearest palette colour for each row of lab (N, 3).
+
+    Distances use |a-b|^2 = |b|^2 - 2a.b (+|a|^2, constant per row), and rows are processed in
+    chunks of budget / palette-size, so memory stays ~32 MB whatever the palette size.
+    """
+    lab = np.asarray(lab, dtype=np.float64)
+    pal_lab = np.asarray(pal_lab, dtype=np.float64)
+    pal_t, pal_sq = pal_lab.T, (pal_lab ** 2).sum(1)
+    chunk = max(1024, budget // max(1, len(pal_lab)))
     out = np.empty(len(lab), dtype=np.int32)
     for i in range(0, len(lab), chunk):
-        part = lab[i:i + chunk]
-        d = ((part[:, None, :] - pal_lab[None, :, :]) ** 2).sum(-1)
+        d = pal_sq - 2 * (lab[i:i + chunk] @ pal_t)
         out[i:i + chunk] = d.argmin(1)
     return out
 
@@ -210,6 +217,13 @@ def remove_background(img):
 
 # ---------- pipeline ----------
 
+def load_image(path):
+    """Open an image fully into memory, upright: phone photos store their rotation in EXIF."""
+    with Image.open(path) as im:
+        im.load()
+        return ImageOps.exif_transpose(im)
+
+
 def plan(src_w, src_h, s, margin=0):
     """Work out (canvas size, content size, source crop box) for the settings."""
     box = (0, 0, src_w, src_h)
@@ -287,18 +301,24 @@ def downscale(hi, k, size, pal_lab, method):
 
     # smart: per block, find the palette colour most of the (opaque) subpixels belong to,
     # then use the mean of just those subpixels so the colour is true but never a blend of an edge.
+    # Only the (block, colour) pairs that actually occur are counted, so memory scales with the
+    # number of subpixels rather than blocks x palette size.
     p = len(pal_lab)
     labels = nearest(lab_hi.reshape(-1, 3), pal_lab).reshape(h * k, w * k)
-    block = (np.arange(h)[:, None, None, None] * w + np.arange(w)[None, None, :, None])
+    block = (np.arange(h, dtype=np.int64)[:, None, None, None] * w
+             + np.arange(w, dtype=np.int64)[None, None, :, None])
     block = np.broadcast_to(block, (h, k, w, k)).reshape(h * k, w * k)
     use = opaque_hi | ~opaque.repeat(k, 0).repeat(k, 1)  # transparent blocks still get a colour
-    idx = (block * p + labels)[use]
-    counts = np.bincount(idx, minlength=h * w * p).reshape(h * w, p)
-    sums = np.stack([np.bincount(idx, weights=lab_hi[..., c][use], minlength=h * w * p) for c in range(3)], -1)
-    sums = sums.reshape(h * w, p, 3)
-    best = counts.argmax(1)
-    rows = np.arange(h * w)
-    lab = sums[rows, best] / np.maximum(counts[rows, best], 1)[:, None]
+    keys, inverse, counts = np.unique((block * p + labels)[use], return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
+    sums = np.stack([np.bincount(inverse, weights=lab_hi[..., c][use], minlength=len(keys))
+                     for c in range(3)], -1)
+    blk, colour = keys // p, keys % p
+    # Per block: highest count wins, ties go to the lowest palette index.
+    order = np.lexsort((colour, -counts, blk))
+    first = order[np.r_[True, blk[order][1:] != blk[order][:-1]]]
+    lab = np.zeros((h * w, 3))
+    lab[blk[first]] = sums[first] / counts[first, None]
     return lab.reshape(h, w, 3), opaque
 
 
@@ -591,9 +611,7 @@ def main(argv=None):
     except ValueError:
         sys.exit("Error: --recolor takes OLD=NEW hex colours, e.g. 1d2b53=ff004d")
     t = time.perf_counter()
-    with Image.open(src) as im:
-        im.load()
-        result, palette = pixelize(im, s)
+    result, palette = pixelize(load_image(src), s)
     missing = [to_hex(c) for c in mapping if c not in palette]
     if missing:
         print(f"Warning: not in the palette, skipped: {', '.join(missing)}", file=sys.stderr)
