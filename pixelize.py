@@ -28,6 +28,8 @@ CUTOUT_MODEL = MODELS / "u2netp.onnx"
 IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".ico")
 SAVE_TYPES = (".png", ".ico", ".gif", ".webp", ".bmp")
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+MAX_SIZE = 2048        # largest output side in pixels; memory grows with the square of it
+MAX_EXPORT = 16384     # largest saved side after --scale (16384^2 RGBA is already 1 GB)
 
 
 def _hex(*codes):
@@ -426,6 +428,8 @@ def pixelize(img, s=None, cutout=None):
     img = prepare(img, s, cutout)
     margin = 1 if s.outline else 0
     canvas, (cw, ch), box = plan(*img.size, s, margin)
+    if max(canvas) > MAX_SIZE:
+        raise ValueError(f"Output would be {canvas[0]}x{canvas[1]}; the largest side allowed is {MAX_SIZE} px")
     if box != (0, 0, *img.size):
         img = img.crop(box)
 
@@ -531,6 +535,9 @@ def save(img, path, scale=1):
         images = [square.resize((n, n), Image.Resampling.NEAREST) for n in sizes]
         images[-1].save(path, format="ICO", sizes=[(n, n) for n in sizes], append_images=images[:-1])
         return path
+    if max(img.size) * scale > MAX_EXPORT:
+        raise ValueError(f"Scaled output would be {img.width * scale}x{img.height * scale}; "
+                         f"the largest side allowed is {MAX_EXPORT} px")
     big = upscale(img, scale)
     if ext == ".gif":
         # Pixel art has few colours, so a 255-colour quantize is exact; index 255 is kept for transparency.
@@ -560,12 +567,48 @@ def default_output(src, img, ext=".png"):
 # ---------- CLI ----------
 
 def parse_size(text):
+    """'N', 'WxH', 'Wx' or 'xH' -> (w, h); 0 means 'from the aspect ratio'."""
+    raw = text
     text = text.lower().replace(" ", "")
-    if "x" in text:
-        w, h = text.split("x", 1)
-        return int(w or 0), int(h or 0)
-    n = int(text)
-    return n, n
+    parts = text.split("x", 1) if "x" in text else [text, text]
+    if not all(p.isdigit() or p == "" for p in parts) or parts == ["", ""]:
+        raise argparse.ArgumentTypeError(f"{raw!r} is not a size: use N, WxH, Wx or xH, e.g. 32 or 64x48")
+    w, h = (int(p or 0) for p in parts)
+    if max(w, h) > MAX_SIZE:
+        raise argparse.ArgumentTypeError(f"{raw!r} is too big: the largest side allowed is {MAX_SIZE} px")
+    return w, h
+
+
+def _ranged(kind, lo, hi=None):
+    """argparse type: a number of `kind` (int/float) within [lo, hi]."""
+    def check(text):
+        try:
+            v = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a{'n integer' if kind is int else ' number'}")
+        if v < lo or (hi is not None and v > hi):
+            raise argparse.ArgumentTypeError(f"{text} is out of range ({lo} to {hi})" if hi is not None
+                                             else f"{text} must be at least {lo}")
+        return v
+    return check
+
+
+def _hex_arg(text):
+    if not text.strip():
+        return ""  # blank = keep transparency (also the default, which argparse runs through here)
+    try:
+        parse_hex(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a hex colour, e.g. 1a1c2c or #fff")
+    return text
+
+
+def _recolor_arg(text):
+    try:
+        old, new = text.split("=", 1)
+        return parse_hex(old), parse_hex(new)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} should be OLD=NEW hex colours, e.g. 1d2b53=ff004d")
 
 
 def build_parser():
@@ -576,36 +619,47 @@ def build_parser():
     p.add_argument("input", help="Image file")
     p.add_argument("-o", "--output", help="Output file; extension picks the format "
                                           "(.png .ico .gif .webp .bmp). Default: <input>_<W>x<H>.png")
-    p.add_argument("-s", "--size",
+    p.add_argument("-s", "--size", type=parse_size,
                    help="Output size: N (square), WxH, Wx (keep aspect) or xH. Default 32")
-    p.add_argument("-p", "--pixel-size", type=int, default=0,
+    p.add_argument("-p", "--pixel-size", type=_ranged(int, 1), default=0,
                    help="Instead of --size: source pixels per output pixel (keeps original aspect)")
     p.add_argument("--fit", choices=FITS, default="fit",
                    help="When the aspect differs: fit (pad), crop or stretch. Default fit")
     p.add_argument("--palette", default="auto", choices=["auto", *PALETTES], help="Colour palette. Default auto")
-    p.add_argument("-c", "--colors", type=int, default=16, help="Colours for the auto palette. Default 16")
+    p.add_argument("-c", "--colors", type=_ranged(int, 2, 256), default=16,
+                   help="Colours for the auto palette, 2-256. Default 16")
     p.add_argument("-d", "--dither", choices=DITHERS, default="none", help="Dithering. Default none")
     p.add_argument("-m", "--method", choices=METHODS, default="smart", help="Downscale method. Default smart")
     p.add_argument("--outline", action="store_true", help="Add a 1px dark outline around the shape")
     p.add_argument("--remove-bg", action="store_true", help="AI background removal (see setup_tools.py)")
     p.add_argument("--no-trim", action="store_true", help="Keep transparent borders")
     p.add_argument("--no-cleanup", action="store_true", help="Keep stray single pixels")
-    p.add_argument("--contrast", type=float, default=1.0, help="Contrast boost, 1 = unchanged")
-    p.add_argument("--saturation", type=float, default=1.0, help="Saturation boost, 1 = unchanged")
-    p.add_argument("--background", default="", help="Fill transparency with this hex colour, e.g. 1a1c2c")
-    p.add_argument("--recolor", action="append", default=[], metavar="OLD=NEW",
+    p.add_argument("--contrast", type=_ranged(float, 0), default=1.0, help="Contrast boost, 1 = unchanged")
+    p.add_argument("--saturation", type=_ranged(float, 0), default=1.0, help="Saturation boost, 1 = unchanged")
+    p.add_argument("--background", type=_hex_arg, default="", help="Fill transparency with this hex colour, e.g. 1a1c2c")
+    p.add_argument("--recolor", action="append", type=_recolor_arg, default=[], metavar="OLD=NEW",
                    help="Swap a palette colour, e.g. --recolor 1d2b53=ff004d (repeatable; "
                         "the palette is printed after each run)")
-    p.add_argument("--scale", type=int, default=1, help="Enlarge the saved image N times with hard pixel edges")
+    p.add_argument("--scale", type=_ranged(int, 1), default=1, help="Enlarge the saved image N times with hard pixel edges")
     return p
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     src = Path(args.input)
-    if not src.is_file():
+    if not src.exists():
         sys.exit(f"Error: {src} not found")
-    width, height = parse_size(args.size) if args.size else ((0, 0) if args.pixel_size else (32, 32))
+    if not src.is_file():
+        sys.exit(f"Error: {src} is not a file")
+    if args.output:
+        out = Path(args.output)
+        if out.suffix.lower() not in SAVE_TYPES:
+            parser.error(f"argument -o/--output: can't save {out.suffix or 'files without an extension'}; "
+                         f"use {', '.join(SAVE_TYPES)}")
+        if not out.parent.is_dir():
+            sys.exit(f"Error: output folder {out.parent} does not exist")
+    width, height = args.size if args.size else ((0, 0) if args.pixel_size else (32, 32))
     s = Settings(width=width, height=height, pixel_size=args.pixel_size, fit=args.fit, palette=args.palette,
                  colors=args.colors, dither=args.dither, method=args.method, outline=args.outline,
                  remove_bg=args.remove_bg, trim=not args.no_trim, cleanup=not args.no_cleanup,
@@ -615,18 +669,27 @@ def main(argv=None):
         ok, msg = cutout_status()
         if not ok:
             sys.exit(f"Error: {msg}")
-    try:
-        mapping = {parse_hex(old): parse_hex(new) for old, new in (r.split("=", 1) for r in args.recolor)}
-    except ValueError:
-        sys.exit("Error: --recolor takes OLD=NEW hex colours, e.g. 1d2b53=ff004d")
+    mapping = dict(args.recolor)
     t = time.perf_counter()
-    result, palette = pixelize(load_image(src), s)
+    try:
+        img = load_image(src)
+    except (OSError, ValueError) as e:  # UnidentifiedImageError is an OSError
+        sys.exit(f"Error: can't read {src} as an image ({e.__class__.__name__})")
+    try:
+        result, palette = pixelize(img, s)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
     missing = [to_hex(c) for c in mapping if c not in palette]
     if missing:
         print(f"Warning: not in the palette, skipped: {', '.join(missing)}", file=sys.stderr)
     result = recolor(result, mapping)
     out = Path(args.output) if args.output else default_output(src, result)
-    save(result, out, max(1, args.scale))
+    try:
+        save(result, out, args.scale)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
+    except OSError as e:
+        sys.exit(f"Error: couldn't write {out}: {e.strerror or e}")
     ms = (time.perf_counter() - t) * 1000
     print(f"{result.width}x{result.height}, {len(palette)} colours, {ms:.0f} ms -> {out}")
     print("palette: " + " ".join(to_hex(c) for c in palette))
