@@ -166,6 +166,66 @@ class FileDrop:
         return self.user32.CallWindowProcW(self._old, hwnd, msg, wparam, lparam)
 
 
+def _runs(a):
+    """Label each horizontal run of True pixels in each row 1, 2, 3...; 0 where False."""
+    start = a.copy()
+    start[:, 1:] &= ~a[:, :-1]
+    return np.cumsum(start.ravel()).reshape(a.shape) * a
+
+
+def flood_region(same, x, y, quick_rounds=6):
+    """Mask of the 4-connected region of True pixels in `same` (H, W bool) that contains (x, y).
+
+    Fast path: grow the region a whole run at a time, alternating rows and columns; ordinary shapes
+    settle in a few numpy rounds. Winding shapes (spirals, mazes) need a round per turn, so after
+    quick_rounds it switches to a breadth-first search over the graph of row runs, whose cost does
+    not depend on how winding the region is.
+    """
+    if not same[y, x]:
+        return np.zeros_like(same)
+    rows, cols = _runs(same), _runs(same.T).T
+    mask = np.zeros_like(same)
+    mask[y, x] = True
+    count = 1
+    for _ in range(quick_rounds):
+        for lab in (rows, cols):
+            hit = np.zeros(int(lab.max()) + 1, dtype=bool)
+            hit[lab[mask]] = True
+            hit[0] = False
+            mask = hit[lab]
+        n = int(mask.sum())
+        if n == count:
+            return mask
+        count = n
+    return _run_graph_fill(rows, same, x, y)
+
+
+def _run_graph_fill(lab, same, x, y):
+    """Region via BFS over row runs: runs in neighbouring rows that touch are linked."""
+    n = int(lab.max())
+    touch = same[:-1] & same[1:]
+    up, down = lab[:-1][touch], lab[1:][touch]
+    src, dst = np.concatenate([up, down]), np.concatenate([down, up])
+    order = np.argsort(src, kind="stable")
+    src, dst = src[order], dst[order]
+    first = np.searchsorted(src, np.arange(n + 2))   # CSR: neighbours of run r are dst[first[r]:first[r+1]]
+    seen = np.zeros(n + 1, dtype=bool)
+    frontier = np.array([lab[y, x]])
+    seen[frontier] = True
+    while frontier.size:
+        lo, hi = first[frontier], first[frontier + 1]
+        counts = hi - lo
+        total = int(counts.sum())
+        if not total:
+            break
+        idx = np.repeat(lo - np.cumsum(counts) + counts, counts) + np.arange(total)
+        nxt = np.unique(dst[idx])
+        frontier = nxt[~seen[nxt]]
+        seen[frontier] = True
+    seen[0] = False
+    return seen[lab]
+
+
 def line_points(a, b):
     """Pixels on the straight line from a to b (Bresenham), excluding a."""
     (x0, y0), (x1, y1) = a, b
@@ -265,7 +325,7 @@ def setup_style(root):
               foreground=[("disabled", FAINT), ("selected", "white"), ("active", TEXT)],
               **{k: [("disabled", FIELD), ("selected", ACCENT), ("active", BORDER), ("!selected", FIELD)]
                  for k in ("background", "bordercolor", "lightcolor", "darkcolor")})
-    style.configure("SmallSeg.Toolbutton", **flat(FIELD), foreground=MUTED, padding=(px(10), px(3)),
+    style.configure("SmallSeg.Toolbutton", **flat(FIELD), foreground=MUTED, padding=(px(7), px(3)),
                     anchor="center", font=(UI, 9, "bold"))
     style.map("SmallSeg.Toolbutton",
               foreground=[("disabled", FAINT), ("selected", "white"), ("active", TEXT)],
@@ -476,11 +536,12 @@ class App(tk.Tk):
         self.color_map = {}       # those swaps matched onto the current palette: {palette rgb: new rgb}
         self.swap_origin = {}     # palette rgb -> the color_swaps key it was matched from
         self.layout = None        # layout key of the shown result; edits belong to it
-        self.paint_stash = {}     # layout key -> (edits, undo_stack) set aside when the layout changed
+        self.paint_stash = {}     # layout key -> (edits, undo_stack, redo_stack) set aside on a layout change
         self.swatch_hits = []     # (x0, y0, x1, y1, original rgb) for each drawn swatch
         self.edits = {}           # pencil/eraser edits on top of the render: {(col, row): rgba or ERASE}
         self.result_bg = ""       # background setting the shown result was rendered with
-        self.undo_stack = []      # one {(col, row): previous edit or None} per stroke
+        self.undo_stack = []      # one step per stroke/fill/clear: {(col, row): previous edit or None}
+        self.redo_stack = []      # steps undone, in the same form, until a new edit is made
         self.stroke = None        # the stroke being drawn
         self.last_pixel = None
         self.brush = (0, 0, 0)
@@ -526,6 +587,9 @@ class App(tk.Tk):
         self.bind_all("<Control-v>", self.paste)
         self.bind_all("<Control-s>", lambda e: self.save())
         self.bind_all("<Control-z>", lambda e: self.undo())
+        self.bind_all("<Control-Z>", self.undo_or_redo)  # Ctrl+Shift+Z, or Ctrl+Z with Caps Lock
+        self.bind_all("<Control-y>", lambda e: self.redo())
+        self.bind_all("<Control-Y>", lambda e: self.redo())
         self.tool_var.trace_add("write", lambda *_: self.update_tool())
         self.after(50, self.poll)
         if initial:
@@ -709,15 +773,15 @@ class App(tk.Tk):
 
         def view_controls(parent):
             box = ttk.Frame(parent, style="Card.TFrame")
-            self.segmented(box, self.tool_var, {"view": "View", "pencil": "Pencil", "eraser": "Eraser"},
+            self.segmented(box, self.tool_var, {"view": "View", "pencil": "Pencil", "fill": "Fill", "eraser": "Eraser"},
                            style="SmallSeg.Toolbutton").pack(side="left")
             self.brush_box = tk.Canvas(box, width=px(22), height=px(22), bg=CARD, highlightthickness=0,
                                        cursor="hand2")
-            self.brush_box.pack(side="left", padx=(px(8), px(18)))
+            self.brush_box.pack(side="left", padx=(px(8), px(12)))
             self.brush_box.bind("<Button-1>", lambda e: self.pick_brush())
             self.draw_brush()
             ttk.Checkbutton(box, text="Grid", variable=self.grid_var, style="Card.TCheckbutton").pack(
-                side="left", padx=(0, px(14)))
+                side="left", padx=(0, px(10)))
             self.segmented(box, self.view_var, {"result": "Pixel art", "original": "Original"},
                            style="SmallSeg.Toolbutton").pack(side="left")
             return box
@@ -760,12 +824,14 @@ class App(tk.Tk):
         actions = ttk.Frame(exp, style="Card.TFrame")
         actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(px(12), 0))
         self.save_hint = ttk.Label(actions, style="Hint.TLabel")
-        self.save_hint.pack(side="left")
         self.save_btn = ttk.Button(actions, text="Save", style="Accent.TButton", command=self.save, state="disabled")
         self.save_btn.pack(side="right")
         self.folder_btn = ttk.Button(actions, text="Show in folder", style="Card.TButton", command=self.show_folder,
                                      state="disabled")
         self.folder_btn.pack(side="right", padx=(0, px(10)))
+        # Packed last so Save and Show in folder always keep their width; the hint wraps in what's left.
+        self.save_hint.pack(side="left", fill="x", expand=True, padx=(0, px(12)))
+        self.save_hint.bind("<Configure>", lambda e: self.save_hint.config(wraplength=max(px(80), e.width)))
         self.format_var.trace_add("write", lambda *_: self.update_format_hint())
         self.update_format_hint()
 
@@ -919,6 +985,7 @@ class App(tk.Tk):
         self.swap_origin.clear()
         self.edits.clear()
         self.undo_stack.clear()
+        self.redo_stack.clear()
         self.paint_stash.clear()
         self.layout = None
         self.update_reset_btn()
@@ -1065,10 +1132,10 @@ class App(tk.Tk):
         """
         if layout == self.layout:
             return None
-        had_paint = bool(self.edits or self.undo_stack)
+        had_paint = bool(self.edits or self.undo_stack or self.redo_stack)
         if self.layout is not None and had_paint:
-            self.paint_stash[self.layout] = (self.edits, self.undo_stack)
-        self.edits, self.undo_stack = self.paint_stash.pop(layout, ({}, []))
+            self.paint_stash[self.layout] = (self.edits, self.undo_stack, self.redo_stack)
+        self.edits, self.undo_stack, self.redo_stack = self.paint_stash.pop(layout, ({}, [], []))
         self.stroke = None
         self.layout = layout
         if self.edits:
@@ -1108,9 +1175,10 @@ class App(tk.Tk):
         rgba = np.asarray(img.convert("RGBA")).copy()
         # Erasing means "back to empty": the background fill if the render has one, else transparent.
         erased = (*pixelize.parse_hex(self.result_bg), 255) if self.result_bg else (0, 0, 0, 0)
-        for (col, row), value in self.edits.items():
-            if row < rgba.shape[0] and col < rgba.shape[1]:
-                rgba[row, col] = erased if value == ERASE else value
+        where = np.array(list(self.edits), dtype=np.int64).reshape(-1, 2)
+        values = np.array([erased if v == ERASE else v for v in self.edits.values()], dtype=np.uint8)
+        inside = (where[:, 0] < rgba.shape[1]) & (where[:, 1] < rgba.shape[0])
+        rgba[where[inside, 1], where[inside, 0]] = values[inside]
         return Image.fromarray(rgba, "RGBA")
 
     def draw_swatches(self):
@@ -1154,7 +1222,7 @@ class App(tk.Tk):
                 self.info_label.config(text=self.info_text, fg=TEXT)
             return
         shown = self.color_map.get(rgb, rgb)
-        if self.tool_var.get() == "pencil":
+        if self.tool_var.get() in ("pencil", "fill"):
             self.info_label.config(text=f"#{pixelize.to_hex(shown)}   ·   click to paint with this colour",
                                    fg=ACCENT_HOVER)
             return
@@ -1167,7 +1235,7 @@ class App(tk.Tk):
         rgb = self.swatch_at(event)
         if rgb is None:
             return
-        if self.tool_var.get() == "pencil":
+        if self.tool_var.get() in ("pencil", "fill"):
             self.set_brush(self.color_map.get(rgb, rgb))
             return
         current = "#" + pixelize.to_hex(self.color_map.get(rgb, rgb))
@@ -1211,7 +1279,11 @@ class App(tk.Tk):
         if tool != "view" and self.view_var.get() != "result":
             self.view_var.set("result")
         self.preview.painting = tool != "view"
-        self.preview.config(cursor={"pencil": "pencil", "eraser": "dotbox"}.get(tool, ""))
+        cursor = {"pencil": "pencil", "fill": "spraycan", "eraser": "dotbox"}.get(tool, "")
+        try:
+            self.preview.config(cursor=cursor)
+        except tk.TclError:  # cursor name not available on this platform
+            self.preview.config(cursor="crosshair")
         self.preview.draw()
 
     def draw_brush(self):
@@ -1223,7 +1295,7 @@ class App(tk.Tk):
     def set_brush(self, rgb):
         self.brush = tuple(rgb)
         self.draw_brush()
-        if self.tool_var.get() != "pencil":
+        if self.tool_var.get() not in ("pencil", "fill"):
             self.tool_var.set("pencil")
 
     def pick_brush(self):
@@ -1243,6 +1315,9 @@ class App(tk.Tk):
 
     def paint_start(self, event):
         if self.tool_var.get() == "view" or self.result is None:
+            return
+        if self.tool_var.get() == "fill":
+            self.fill(event)
             return
         self.stroke = {}
         self.last_pixel = None
@@ -1271,26 +1346,79 @@ class App(tk.Tk):
 
     def paint_end(self, event):
         if self.stroke:
-            self.undo_stack.append(self.stroke)
-            self.update_reset_btn()
+            self.push_step(self.stroke)
         self.stroke = None
 
-    def undo(self):
-        if not self.undo_stack or isinstance(self.focus_get(), (tk.Entry, ttk.Entry, ttk.Spinbox)):
+    def fill(self, event):
+        """Fill the connected area of the clicked colour (as shown, swaps and paint included)."""
+        xy = self.preview.pixel_at(event.x, event.y)
+        if xy is None:
             return
-        for p, previous in self.undo_stack.pop().items():
-            if previous is None:
+        shown = np.asarray(self.final())
+        col, row = xy
+        target = shown[row, col]
+        if target[3] == 0:
+            same = shown[..., 3] == 0  # every transparent pixel counts as one colour
+        else:
+            same = (shown == target).all(-1)
+        value = (*self.brush, 255)
+        if target[3] and tuple(int(v) for v in target) == value:
+            return  # already this colour
+        step = {}
+        for r, c in zip(*np.nonzero(flood_region(same, col, row))):
+            p = (int(c), int(r))
+            step[p] = self.edits.get(p)
+            self.edits[p] = value
+        self.push_step(step)
+        self.preview.show(result=self.final())
+
+    def push_step(self, step):
+        """Record a finished edit (stroke, fill or clear) for undo; a new edit ends the redo history."""
+        self.undo_stack.append(step)
+        self.redo_stack.clear()
+        self.update_reset_btn()
+
+    def apply_step(self, step):
+        """Apply {pixel: edit or None}; return the step that reverses it."""
+        inverse = {p: self.edits.get(p) for p in step}
+        for p, value in step.items():
+            if value is None:
                 self.edits.pop(p, None)
             else:
-                self.edits[p] = previous
+                self.edits[p] = value
+        return inverse
+
+    def typing(self):
+        """True while a text field has focus, so Ctrl+Z/Y edit the text instead of the paint."""
+        try:
+            w = self.focus_get()
+        except KeyError:  # focus is in a combobox drop-down, which tkinter can't name
+            return True
+        if isinstance(w, ttk.Combobox) and w.instate(["readonly"]):
+            return False  # pick-only lists (palette, downscale) have no text to undo
+        return isinstance(w, (tk.Entry, ttk.Entry, ttk.Spinbox))
+
+    def undo(self):
+        if self.undo_stack and not self.typing():
+            self.redo_stack.append(self.apply_step(self.undo_stack.pop()))
+            self.after_step()
+
+    def redo(self):
+        if self.redo_stack and not self.typing():
+            self.undo_stack.append(self.apply_step(self.redo_stack.pop()))
+            self.after_step()
+
+    def undo_or_redo(self, event):
+        (self.redo if event.state & 0x1 else self.undo)()  # Shift held -> redo
+
+    def after_step(self):
         self.preview.show(result=self.final())
         self.update_reset_btn()
 
     def clear_paint(self):
-        self.edits.clear()
-        self.undo_stack.clear()
-        self.preview.show(result=self.final())
-        self.update_reset_btn()
+        if self.edits:
+            self.push_step(self.apply_step({p: None for p in self.edits}))  # undoable
+        self.after_step()
 
     # ---------- saving ----------
 
